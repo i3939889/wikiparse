@@ -7,14 +7,16 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Optional
 
-from extractors import validate_dob
+from extractors import validate_birth_place, validate_dob
 
 
 @dataclass
 class LLMResult:
     dob: Optional[str]
     precision: Optional[str]
+    birth_place: Optional[str]
     evidence: Optional[str]
+    birth_place_evidence: Optional[str]
     notes: str
     attempts: int
 
@@ -27,25 +29,50 @@ class LLMClient:
         self.timeout_seconds = timeout_seconds
 
     def extract_dob(self, title: str, wikitext: str, max_retries: int = 2) -> LLMResult:
+        return self.extract_profile(
+            title=title,
+            wikitext=wikitext,
+            need_dob=True,
+            need_birth_place=False,
+            max_retries=max_retries,
+        )
+
+    def extract_profile(
+        self,
+        title: str,
+        wikitext: str,
+        need_dob: bool = True,
+        need_birth_place: bool = True,
+        max_retries: int = 2,
+    ) -> LLMResult:
         snippet = self._build_snippet(wikitext)
         attempts = 0
-        last_error = "dob_not_found"
+        last_error = "llm_no_fields"
 
         for _ in range(max_retries + 1):
             attempts += 1
             try:
-                payload = self._build_payload(title=title, snippet=snippet)
+                payload = self._build_payload(
+                    title=title,
+                    snippet=snippet,
+                    need_dob=need_dob,
+                    need_birth_place=need_birth_place,
+                )
                 raw = self._post_json(payload)
                 parsed = self._parse_response(raw)
-                if validate_dob(parsed.get("dob"), parsed.get("precision")):
-                    if parsed.get("dob") is None:
-                        note = "llm_no_dob"
-                    else:
-                        note = "llm_dob_found"
+                dob_ok = (not need_dob) or validate_dob(parsed.get("dob"), parsed.get("precision"))
+                place_ok = (not need_birth_place) or (
+                    parsed.get("birth_place") is None or validate_birth_place(parsed.get("birth_place"))
+                )
+                if dob_ok and place_ok:
+                    has_any = (parsed.get("dob") is not None) or (parsed.get("birth_place") is not None)
+                    note = "llm_dob_found" if has_any else "llm_no_dob"
                     return LLMResult(
                         dob=parsed.get("dob"),
                         precision=parsed.get("precision"),
+                        birth_place=parsed.get("birth_place"),
                         evidence=parsed.get("evidence"),
+                        birth_place_evidence=parsed.get("birth_place_evidence"),
                         notes=note,
                         attempts=attempts,
                     )
@@ -59,20 +86,36 @@ class LLMClient:
             except Exception:
                 last_error = "llm_unexpected_error"
 
-        return LLMResult(dob=None, precision=None, evidence=None, notes=last_error, attempts=attempts)
+        return LLMResult(
+            dob=None,
+            precision=None,
+            birth_place=None,
+            evidence=None,
+            birth_place_evidence=None,
+            notes=last_error,
+            attempts=attempts,
+        )
 
-    def _build_payload(self, title: str, snippet: str) -> dict:
+    def _build_payload(self, title: str, snippet: str, need_dob: bool, need_birth_place: bool) -> dict:
         system = (
-            "You extract date of birth from Chinese wiki text. "
-            "Return JSON only with keys: dob, precision, evidence, notes. "
+            "You extract profile fields from Chinese wiki text. "
+            "Return JSON only with keys: dob, precision, birth_place, evidence, birth_place_evidence, notes. "
             "dob must be YYYY or YYYY-MM or YYYY-MM-DD or null. "
+            "birth_place must be a short place string or null. "
             "precision must be year/month/day/null. Never guess. "
             "Set notes to one of: llm_dob_found, llm_no_dob. "
             "No markdown. No explanation. Output must be one JSON object."
         )
+        target_fields = []
+        if need_dob:
+            target_fields.append("dob")
+        if need_birth_place:
+            target_fields.append("birth_place")
+        targets = ", ".join(target_fields) if target_fields else "none"
         user = (
             f"title: {title}\n"
             f"snippet:\n{snippet}\n\n"
+            f"Need to extract: {targets}\n"
             "Output JSON only."
         )
         return {
@@ -105,7 +148,9 @@ class LLMClient:
 
         dob = obj.get("dob")
         precision = obj.get("precision")
+        birth_place = obj.get("birth_place")
         evidence = obj.get("evidence")
+        birth_place_evidence = obj.get("birth_place_evidence")
         notes = obj.get("notes")
 
         if dob in ("", "null"):
@@ -119,6 +164,10 @@ class LLMClient:
             precision = precision.strip().lower()
         if isinstance(evidence, str):
             evidence = evidence.strip()[:240]
+        if isinstance(birth_place, str):
+            birth_place = birth_place.strip()[:80]
+        if isinstance(birth_place_evidence, str):
+            birth_place_evidence = birth_place_evidence.strip()[:240]
         if isinstance(notes, str):
             notes = notes.strip()
         if notes not in ("llm_dob_found", "llm_no_dob", None, ""):
@@ -127,7 +176,9 @@ class LLMClient:
         return {
             "dob": dob,
             "precision": precision,
+            "birth_place": birth_place if birth_place else None,
             "evidence": evidence if evidence else None,
+            "birth_place_evidence": birth_place_evidence if birth_place_evidence else None,
             "notes": notes if notes else "",
         }
 

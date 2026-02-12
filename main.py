@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 
 from dotenv import load_dotenv
 
-from extractors import extract_rule_dob, is_person_page
+from extractors import extract_rule_birth_place, extract_rule_dob, is_person_page
 from llm_client import LLMClient
 
 
@@ -150,8 +150,21 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def run_llm_task(llm_client: LLMClient, title: str, wikitext: str, llm_retries: int):
-    return llm_client.extract_dob(title=title, wikitext=wikitext, max_retries=llm_retries)
+def run_llm_task(
+    llm_client: LLMClient,
+    title: str,
+    wikitext: str,
+    need_dob: bool,
+    need_birth_place: bool,
+    llm_retries: int,
+):
+    return llm_client.extract_profile(
+        title=title,
+        wikitext=wikitext,
+        need_dob=need_dob,
+        need_birth_place=need_birth_place,
+        max_retries=llm_retries,
+    )
 
 
 def run(config: Config) -> None:
@@ -229,10 +242,14 @@ def run(config: Config) -> None:
                 title = meta["title"]
                 source = meta["source"]
                 evidence = meta["evidence"]
+                birth_place = meta["birth_place"]
+                birth_place_source = meta["birth_place_source"]
+                birth_place_evidence = meta["birth_place_evidence"]
                 notes = meta["notes"]
                 dob = meta["dob"]
                 precision = meta["precision"]
                 attempts_rule = meta["attempts_rule"]
+                need_dob = meta["need_dob"]
 
                 attempts_llm = 0
                 status = "success" if dob else "failed"
@@ -246,13 +263,21 @@ def run(config: Config) -> None:
                         source = "llm"
                         evidence = llm.evidence
                         status = "success"
-                        notes = llm.notes
+                        if need_dob:
+                            notes = llm.notes
                     else:
-                        status = "failed"
-                        notes = llm.notes or "dob_not_found"
+                        if need_dob:
+                            status = "failed"
+                            notes = llm.notes or "dob_not_found"
+
+                    if llm.birth_place is not None:
+                        birth_place = llm.birth_place
+                        birth_place_source = "llm"
+                        birth_place_evidence = llm.birth_place_evidence
                 except Exception:
-                    status = "failed"
-                    notes = "llm_unexpected_error"
+                    if need_dob:
+                        status = "failed"
+                        notes = "llm_unexpected_error"
 
                 record = {
                     "pageid": pageid or None,
@@ -261,6 +286,9 @@ def run(config: Config) -> None:
                     "precision": precision,
                     "source": source,
                     "evidence": evidence,
+                    "birth_place": birth_place,
+                    "birth_place_source": birth_place_source,
+                    "birth_place_evidence": birth_place_evidence,
                     "status": status,
                     "notes": notes,
                     "attempts_rule": attempts_rule,
@@ -295,6 +323,7 @@ def run(config: Config) -> None:
                 continue
 
             rule = extract_rule_dob(text)
+            place_rule = extract_rule_birth_place(text)
             attempts_rule = 1
             attempts_llm = 0
 
@@ -302,12 +331,24 @@ def run(config: Config) -> None:
             precision = rule.precision
             source = rule.source
             evidence = rule.evidence
+            birth_place = place_rule.birth_place
+            birth_place_source = place_rule.source
+            birth_place_evidence = place_rule.evidence
             status = "success" if rule.dob else "failed"
             notes = rule.notes
 
-            if rule.dob is None and llm_client is not None:
+            need_dob = rule.dob is None
+            need_birth_place = place_rule.birth_place is None
+
+            if (need_dob or need_birth_place) and llm_client is not None:
                 if executor is None:
-                    llm = llm_client.extract_dob(title=title, wikitext=text, max_retries=config.llm_retries)
+                    llm = llm_client.extract_profile(
+                        title=title,
+                        wikitext=text,
+                        need_dob=need_dob,
+                        need_birth_place=need_birth_place,
+                        max_retries=config.llm_retries,
+                    )
                     attempts_llm = llm.attempts
                     if llm.dob is not None:
                         dob = llm.dob
@@ -315,10 +356,17 @@ def run(config: Config) -> None:
                         source = "llm"
                         evidence = llm.evidence
                         status = "success"
-                        notes = llm.notes
+                        if need_dob:
+                            notes = llm.notes
                     else:
-                        status = "failed"
-                        notes = llm.notes or "dob_not_found"
+                        if need_dob:
+                            status = "failed"
+                            notes = llm.notes or "dob_not_found"
+
+                    if llm.birth_place is not None:
+                        birth_place = llm.birth_place
+                        birth_place_source = "llm"
+                        birth_place_evidence = llm.birth_place_evidence
 
                     record = {
                         "pageid": pageid or None,
@@ -327,6 +375,9 @@ def run(config: Config) -> None:
                         "precision": precision,
                         "source": source,
                         "evidence": evidence,
+                        "birth_place": birth_place,
+                        "birth_place_source": birth_place_source,
+                        "birth_place_evidence": birth_place_evidence,
                         "status": status,
                         "notes": notes,
                         "attempts_rule": attempts_rule,
@@ -335,7 +386,15 @@ def run(config: Config) -> None:
                     }
                     write_record(record=record, pageid=pageid, title=title)
                 else:
-                    fut = executor.submit(run_llm_task, llm_client, title, text, config.llm_retries)
+                    fut = executor.submit(
+                        run_llm_task,
+                        llm_client,
+                        title,
+                        text,
+                        need_dob,
+                        need_birth_place,
+                        config.llm_retries,
+                    )
                     pending[fut] = {
                         "pageid": pageid,
                         "title": title,
@@ -343,8 +402,12 @@ def run(config: Config) -> None:
                         "precision": precision,
                         "source": source,
                         "evidence": evidence,
+                        "birth_place": birth_place,
+                        "birth_place_source": birth_place_source,
+                        "birth_place_evidence": birth_place_evidence,
                         "notes": notes,
                         "attempts_rule": attempts_rule,
+                        "need_dob": need_dob,
                     }
                     if len(pending) >= max_in_flight and drain_pending(block=True):
                         break
@@ -356,6 +419,9 @@ def run(config: Config) -> None:
                     "precision": precision,
                     "source": source,
                     "evidence": evidence,
+                    "birth_place": birth_place,
+                    "birth_place_source": birth_place_source,
+                    "birth_place_evidence": birth_place_evidence,
                     "status": status,
                     "notes": notes,
                     "attempts_rule": attempts_rule,

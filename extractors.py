@@ -84,6 +84,14 @@ class RuleResult:
     notes: str
 
 
+@dataclass
+class PlaceRuleResult:
+    birth_place: Optional[str]
+    source: str
+    evidence: Optional[str]
+    notes: str
+
+
 def normalize_dob(year: str, month: Optional[str] = None, day: Optional[str] = None) -> tuple[Optional[str], Optional[str]]:
     try:
         y = int(year)
@@ -183,6 +191,15 @@ def _extract_infobox_birth_value(wikitext: str) -> Optional[str]:
     return None
 
 
+def _extract_infobox_value(wikitext: str, keys: tuple[str, ...]) -> Optional[str]:
+    for key in keys:
+        pattern = re.compile(rf"(?im)^\|\s*{re.escape(key)}\s*=\s*(.+)$")
+        m = pattern.search(wikitext)
+        if m:
+            return m.group(1).strip()
+    return None
+
+
 def _extract_lead(wikitext: str, max_chars: int = 2500) -> str:
     lead = wikitext.split("\n==", 1)[0]
     return lead[:max_chars]
@@ -219,6 +236,31 @@ def _lead_birth_windows(lead: str) -> list[str]:
             windows.append(inside)
 
     return windows
+
+
+def _clean_place_text(text: str) -> str:
+    cleaned = _strip_markup(text)
+    cleaned = re.sub(r"\{\{[^{}]*\|", "", cleaned)
+    cleaned = re.sub(r"\}\}", "", cleaned)
+    cleaned = re.sub(r"\([^)]*\)", "", cleaned)
+    cleaned = re.sub(r"[，。；;].*$", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,;，。|")
+    return cleaned.strip()
+
+
+def validate_birth_place(value: Optional[str]) -> bool:
+    if value is None:
+        return False
+    v = value.strip()
+    if not v:
+        return False
+    if len(v) > 80:
+        return False
+    if re.fullmatch(r"[\d\W_]+", v):
+        return False
+    if any(x in v for x in ("{{", "}}", "[[", "]]", "<ref")):
+        return False
+    return True
 
 
 def is_person_page(title: str, wikitext: str) -> bool:
@@ -300,3 +342,41 @@ def extract_rule_dob(wikitext: str) -> RuleResult:
                 return RuleResult(dob=dob, precision=precision, source="rule_lead", evidence=ev, notes="")
 
     return RuleResult(dob=None, precision=None, source="none", evidence=None, notes="dob_not_found")
+
+
+def extract_rule_birth_place(wikitext: str) -> PlaceRuleResult:
+    infobox_value = _extract_infobox_value(
+        wikitext,
+        ("出生地", "出生地點", "birth_place", "birth place", "place_of_birth", "place of birth"),
+    )
+    if infobox_value:
+        place = _clean_place_text(infobox_value)
+        if validate_birth_place(place):
+            return PlaceRuleResult(
+                birth_place=place,
+                source="rule_infobox",
+                evidence=infobox_value[:240],
+                notes="",
+            )
+
+    lead = _extract_lead(wikitext)
+    for kw in ("生於", "生于", "出生於", "出生于", "出生在", "生在"):
+        start = 0
+        while True:
+            idx = lead.find(kw, start)
+            if idx == -1:
+                break
+            window = lead[idx: idx + 140]
+            m = re.search(rf"{re.escape(kw)}\s*([^，。；;（）(){{}}<>\n]{{1,40}})", window)
+            if m:
+                candidate = _clean_place_text(m.group(1))
+                if validate_birth_place(candidate):
+                    return PlaceRuleResult(
+                        birth_place=candidate,
+                        source="rule_lead",
+                        evidence=window[:240],
+                        notes="",
+                    )
+            start = idx + len(kw)
+
+    return PlaceRuleResult(birth_place=None, source="none", evidence=None, notes="birth_place_not_found")

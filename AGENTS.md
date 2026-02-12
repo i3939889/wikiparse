@@ -34,7 +34,7 @@ This file defines repository-level operating rules for coding agents working in 
 - Read from env vars first: `VLLM_BASE_URL`, `VLLM_API_KEY`, `VLLM_MODEL`.
 
 ## Suggested Output Schema
-- `pageid`, `title`, `dob`, `precision`, `source`, `evidence`, `status`, `notes`, `attempts_rule`, `attempts_llm`, `updated_at`.
+- `pageid`, `title`, `dob`, `precision`, `source`, `evidence`, `birth_place`, `birth_place_source`, `birth_place_evidence`, `status`, `notes`, `attempts_rule`, `attempts_llm`, `updated_at`.
 
 ## Engineering Preferences
 - Use Python + `uv` for dependency management and execution.

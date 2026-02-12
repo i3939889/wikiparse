@@ -1,10 +1,10 @@
 # wikiparse
 
-從中文維基百科 dump（`.xml.bz2`）串流解析條目，抽取人物出生日期（DOB）。
+從中文維基百科 dump（`.xml.bz2`）串流解析條目，抽取人物出生日期（DOB）與出生地（birth_place）。
 
 ## 目標
 - 只處理主命名空間（`ns=0`）且非 redirect 的頁面。
-- 先以規則抽取 DOB，失敗時才呼叫地端 LLM 兜底。
+- 先以規則抽取 DOB 與出生地，失敗時才呼叫地端 LLM 兜底。
 - 結果可持久化、可中斷續跑（resume）。
 - 優先追求穩定與可恢復性，而非極速。
 
@@ -28,6 +28,9 @@ Wiki dump 放在專案下的 `data/` 目錄。建議使用下列檔案（multist
 - `precision`：`day | month | year | null`
 - `source`：`rule_infobox | rule_lead | llm | none`
 - `evidence`：原文片段（可為 `null`）
+- `birth_place`：出生地名稱（可為 `null`）
+- `birth_place_source`：`rule_infobox | rule_lead | llm | none`
+- `birth_place_evidence`：出生地證據片段（可為 `null`）
 - `status`：`success | failed`
 - `notes`：補充資訊（例如 `dob_not_found`、錯誤摘要）
 - `attempts_rule`

@@ -1,4 +1,10 @@
-from extractors import extract_rule_dob, is_person_page, normalize_dob, validate_dob
+from extractors import (
+    extract_rule_birth_place,
+    extract_rule_dob,
+    is_person_page,
+    normalize_dob,
+    validate_dob,
+)
 
 
 def test_normalize_dob_day():
@@ -57,3 +63,28 @@ def test_non_person_flag_category_should_not_match():
 [[Category:國旗]]
 """
     assert not is_person_page("中华人民共和国国旗", text)
+
+
+def test_extract_birth_place_infobox():
+    text = """
+{{Infobox 人物
+| 出生地 = [[臺灣省 (1945年—2018年)|臺灣省]] [[臺北市]]
+}}
+"""
+    r = extract_rule_birth_place(text)
+    assert r.birth_place == "臺灣省 臺北市"
+    assert r.source == "rule_infobox"
+
+
+def test_extract_birth_place_lead():
+    text = "'''王小明'''（1987年3月2日生於台北市）是台灣演員。"
+    r = extract_rule_birth_place(text)
+    assert r.birth_place == "台北市"
+    assert r.source == "rule_lead"
+
+
+def test_extract_birth_place_not_found():
+    text = "'''王小明'''是台灣作家。"
+    r = extract_rule_birth_place(text)
+    assert r.birth_place is None
+    assert r.source == "none"
