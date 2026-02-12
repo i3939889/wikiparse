@@ -22,6 +22,9 @@ class Config:
     input_file: Path
     output_file: Path
     state_file: Path
+    mode: str
+    base_output: Path | None
+    wiki_id: str
     max_pages: int | None
     disable_llm: bool
     llm_retries: int
@@ -35,16 +38,26 @@ class Config:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Extract DOB from zhwiki dump")
+    parser = argparse.ArgumentParser(description="Extract DOB and birth_place from wiki dump")
     parser.add_argument("--input", dest="input_file", default=None, help="Path to .xml.bz2 dump")
-    parser.add_argument("--output", dest="output_file", default="output/dob_results.jsonl")
-    parser.add_argument("--state-file", dest="state_file", default="output/state.json")
+    parser.add_argument("--output", dest="output_file", default=None)
+    parser.add_argument("--state-file", dest="state_file", default=None)
+    parser.add_argument("--mode", choices=("full", "update"), default="full")
+    parser.add_argument("--base-output", dest="base_output", default=None, help="Previous full output jsonl for update mode")
+    parser.add_argument("--wiki-id", dest="wiki_id", default=None, help="Wiki id, e.g. zhwiki")
     parser.add_argument("--max-pages", dest="max_pages", type=int, default=None)
     parser.add_argument("--disable-llm", action="store_true")
     parser.add_argument("--llm-retries", type=int, default=2)
     parser.add_argument("--llm-workers", type=int, default=None, help="Number of LLM fallback worker threads")
     parser.add_argument("--log-every", type=int, default=200)
     return parser.parse_args()
+
+
+def infer_wiki_id(input_file: Path) -> str:
+    stem = input_file.name
+    if "-" in stem:
+        return stem.split("-", 1)[0]
+    return "wiki"
 
 
 def resolve_config(args: argparse.Namespace) -> Config:
@@ -58,10 +71,33 @@ def resolve_config(args: argparse.Namespace) -> Config:
             raise FileNotFoundError("No .xml.bz2 found under data/")
         input_file = candidates[0]
 
+    wiki_id = args.wiki_id or infer_wiki_id(input_file)
+
+    if args.output_file:
+        output_file = Path(args.output_file)
+    elif args.mode == "update":
+        output_file = Path(f"output/{wiki_id}_update_delta.jsonl")
+    else:
+        output_file = Path(f"output/{wiki_id}_dob_birthplace.jsonl")
+
+    if args.state_file:
+        state_file = Path(args.state_file)
+    elif args.mode == "update":
+        state_file = Path(f"output/{wiki_id}_update_state.json")
+    else:
+        state_file = Path(f"output/{wiki_id}_state.json")
+
+    base_output = Path(args.base_output) if args.base_output else None
+    if args.mode == "update" and base_output is None:
+        raise ValueError("--base-output is required in update mode")
+
     return Config(
         input_file=input_file,
-        output_file=Path(args.output_file),
-        state_file=Path(args.state_file),
+        output_file=output_file,
+        state_file=state_file,
+        mode=args.mode,
+        base_output=base_output,
+        wiki_id=wiki_id,
         max_pages=args.max_pages,
         disable_llm=args.disable_llm,
         llm_retries=max(0, int(args.llm_retries)),
@@ -91,6 +127,7 @@ def iter_pages_bz2(path: Path) -> Iterable[dict]:
             title = ""
             ns = ""
             pageid = ""
+            rev_id = ""
             text = ""
             redirect = False
 
@@ -106,12 +143,15 @@ def iter_pages_bz2(path: Path) -> Iterable[dict]:
                     redirect = True
                 elif t == "revision":
                     for rev_child in child:
-                        if strip_ns(rev_child.tag) == "text":
+                        rev_tag = strip_ns(rev_child.tag)
+                        if rev_tag == "id" and not rev_id:
+                            rev_id = rev_child.text or ""
+                        elif rev_tag == "text":
                             text = rev_child.text or ""
-                            break
 
             yield {
                 "pageid": pageid,
+                "rev_id": rev_id,
                 "title": title,
                 "ns": ns,
                 "redirect": redirect,
@@ -139,6 +179,54 @@ def read_seen_pageids(output_file: Path) -> set[str]:
             if pageid:
                 seen.add(pageid)
     return seen
+
+
+def load_base_index(base_output: Path) -> dict[str, dict]:
+    index: dict[str, dict] = {}
+    if not base_output.exists():
+        return index
+
+    with base_output.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            pageid = str(obj.get("pageid") or "").strip()
+            if pageid:
+                index[pageid] = obj
+    return index
+
+
+def _int_or_none(v) -> int | None:
+    try:
+        if v is None or v == "":
+            return None
+        return int(v)
+    except Exception:
+        return None
+
+
+def should_process_update(pageid: str, rev_id: str, old: dict | None) -> bool:
+    if old is None:
+        return True
+
+    old_status = old.get("status")
+    old_birth_place = old.get("birth_place")
+    if old_status != "success":
+        return True
+    if old_birth_place in (None, ""):
+        return True
+
+    new_rev = _int_or_none(rev_id)
+    old_rev = _int_or_none(old.get("rev_id"))
+    if new_rev is not None and old_rev is not None and new_rev > old_rev:
+        return True
+
+    return False
 
 
 def write_state(state_file: Path, payload: dict) -> None:
@@ -171,8 +259,12 @@ def run(config: Config) -> None:
     if not config.input_file.exists():
         raise FileNotFoundError(f"Input file not found: {config.input_file}")
 
+    if config.mode == "update" and (config.base_output is None or not config.base_output.exists()):
+        raise FileNotFoundError(f"Base output not found: {config.base_output}")
+
     config.output_file.parent.mkdir(parents=True, exist_ok=True)
     seen_pageids = read_seen_pageids(config.output_file)
+    base_index = load_base_index(config.base_output) if config.mode == "update" and config.base_output else {}
 
     llm_client = None
     if not config.disable_llm:
@@ -188,9 +280,10 @@ def run(config: Config) -> None:
     written_records = 0
     dropped_non_person = 0
     skipped_seen = 0
+    skipped_up_to_date = 0
 
     with config.output_file.open("a", encoding="utf-8") as out:
-        def write_record(record: dict, pageid: str, title: str) -> None:
+        def write_record(record: dict, pageid: str, title: str, rev_id: str) -> None:
             nonlocal written_records
             out.write(json.dumps(record, ensure_ascii=False) + "\n")
             out.flush()
@@ -202,13 +295,18 @@ def run(config: Config) -> None:
             write_state(
                 config.state_file,
                 {
+                    "mode": config.mode,
+                    "wiki_id": config.wiki_id,
                     "input_file": str(config.input_file),
+                    "base_output": str(config.base_output) if config.base_output else None,
                     "total_pages": total_pages,
                     "eligible_pages": eligible_pages,
                     "written_records": written_records,
                     "dropped_non_person": dropped_non_person,
                     "skipped_seen": skipped_seen,
+                    "skipped_up_to_date": skipped_up_to_date,
                     "last_pageid": pageid or None,
+                    "last_rev_id": rev_id or None,
                     "last_title": title,
                     "updated_at": now_iso(),
                 },
@@ -216,8 +314,9 @@ def run(config: Config) -> None:
 
             if written_records % config.log_every == 0:
                 print(
-                    f"[progress] written={written_records} eligible={eligible_pages} "
-                    f"dropped_non_person={dropped_non_person} skipped_seen={skipped_seen}"
+                    f"[progress] mode={config.mode} written={written_records} eligible={eligible_pages} "
+                    f"dropped_non_person={dropped_non_person} skipped_seen={skipped_seen} "
+                    f"skipped_up_to_date={skipped_up_to_date}"
                 )
 
         def max_reached() -> bool:
@@ -239,6 +338,7 @@ def run(config: Config) -> None:
             for future in done:
                 meta = pending.pop(future)
                 pageid = meta["pageid"]
+                rev_id = meta["rev_id"]
                 title = meta["title"]
                 source = meta["source"]
                 evidence = meta["evidence"]
@@ -280,7 +380,9 @@ def run(config: Config) -> None:
                         notes = "llm_unexpected_error"
 
                 record = {
+                    "wiki": config.wiki_id,
                     "pageid": pageid or None,
+                    "rev_id": rev_id or None,
                     "title": title,
                     "dob": dob,
                     "precision": precision,
@@ -295,7 +397,7 @@ def run(config: Config) -> None:
                     "attempts_llm": attempts_llm,
                     "updated_at": now_iso(),
                 }
-                write_record(record=record, pageid=pageid, title=title)
+                write_record(record=record, pageid=pageid, title=title, rev_id=rev_id)
                 if max_reached():
                     return True
             return False
@@ -311,9 +413,17 @@ def run(config: Config) -> None:
 
             eligible_pages += 1
             pageid = str(page["pageid"] or "").strip()
+            rev_id = str(page["rev_id"] or "").strip()
+
             if pageid and pageid in seen_pageids:
                 skipped_seen += 1
                 continue
+
+            if config.mode == "update":
+                old = base_index.get(pageid) if pageid else None
+                if not should_process_update(pageid=pageid, rev_id=rev_id, old=old):
+                    skipped_up_to_date += 1
+                    continue
 
             title = page["title"]
             text = page["text"]
@@ -369,7 +479,9 @@ def run(config: Config) -> None:
                         birth_place_evidence = llm.birth_place_evidence
 
                     record = {
+                        "wiki": config.wiki_id,
                         "pageid": pageid or None,
+                        "rev_id": rev_id or None,
                         "title": title,
                         "dob": dob,
                         "precision": precision,
@@ -384,7 +496,7 @@ def run(config: Config) -> None:
                         "attempts_llm": attempts_llm,
                         "updated_at": now_iso(),
                     }
-                    write_record(record=record, pageid=pageid, title=title)
+                    write_record(record=record, pageid=pageid, title=title, rev_id=rev_id)
                 else:
                     fut = executor.submit(
                         run_llm_task,
@@ -397,6 +509,7 @@ def run(config: Config) -> None:
                     )
                     pending[fut] = {
                         "pageid": pageid,
+                        "rev_id": rev_id,
                         "title": title,
                         "dob": dob,
                         "precision": precision,
@@ -413,7 +526,9 @@ def run(config: Config) -> None:
                         break
             else:
                 record = {
+                    "wiki": config.wiki_id,
                     "pageid": pageid or None,
+                    "rev_id": rev_id or None,
                     "title": title,
                     "dob": dob,
                     "precision": precision,
@@ -428,7 +543,7 @@ def run(config: Config) -> None:
                     "attempts_llm": attempts_llm,
                     "updated_at": now_iso(),
                 }
-                write_record(record=record, pageid=pageid, title=title)
+                write_record(record=record, pageid=pageid, title=title, rev_id=rev_id)
 
             if executor is not None and pending:
                 if drain_pending(block=False):
@@ -445,12 +560,16 @@ def run(config: Config) -> None:
             executor.shutdown(wait=False, cancel_futures=True)
 
     summary = {
+        "mode": config.mode,
+        "wiki_id": config.wiki_id,
         "input_file": str(config.input_file),
+        "base_output": str(config.base_output) if config.base_output else None,
         "total_pages": total_pages,
         "eligible_pages": eligible_pages,
         "written_records": written_records,
         "dropped_non_person": dropped_non_person,
         "skipped_seen": skipped_seen,
+        "skipped_up_to_date": skipped_up_to_date,
         "output_file": str(config.output_file),
         "state_file": str(config.state_file),
         "finished_at": now_iso(),

@@ -22,7 +22,9 @@ Wiki dump 放在專案下的 `data/` 目錄。建議使用下列檔案（multist
 6. 驗證後立即寫入儲存層，確保可 resume。
 
 ## 輸出欄位（建議）
+- `wiki`：例如 `zhwiki`
 - `pageid`
+- `rev_id`
 - `title`
 - `dob`：`YYYY-MM-DD | YYYY-MM | YYYY | null`
 - `precision`：`day | month | year | null`
@@ -74,11 +76,35 @@ uv run python main.py --max-pages 200 --disable-llm --output output/smoke.jsonl 
 一般執行（允許 LLM fallback）：
 
 ```bash
-uv run python main.py --output output/dob_results.jsonl --state-file output/state.json
+uv run python main.py --wiki-id zhwiki --output output/zhwiki_dob_birthplace.jsonl --state-file output/zhwiki_state.json
+```
+
+Update 模式（增量補齊）：
+
+```bash
+uv run python main.py \
+  --mode update \
+  --wiki-id zhwiki \
+  --input data/zhwiki-2026-05-01-pages-articles-multistream.xml.bz2 \
+  --base-output output/zhwiki_dob_birthplace.jsonl \
+  --output output/zhwiki_update_delta.jsonl \
+  --state-file output/zhwiki_update_state.json
+```
+
+合併 base + delta（產生新 full 檔）：
+
+```bash
+uv run python merge_outputs.py \
+  --base output/zhwiki_dob_birthplace.jsonl \
+  --delta output/zhwiki_update_delta.jsonl \
+  --output output/zhwiki_dob_birthplace_merged.jsonl
 ```
 
 可用參數：
 - `--input`：指定 `.xml.bz2`，預設取 `data/` 第一個檔案
+- `--mode`：`full | update`
+- `--base-output`：update 模式下的舊輸出 JSONL（必填）
+- `--wiki-id`：語系/維基識別（如 `zhwiki`，建議必填）
 - `--max-pages`：最多寫出幾筆人物結果
 - `--disable-llm`：只跑規則抽取
 - `--llm-retries`：LLM 失敗重試次數
